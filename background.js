@@ -6,6 +6,8 @@
 // ("Service worker registration failed. Status code: 14" = startup took too long),
 // which leaves the panel with nothing to talk to and the timer never starts.
 
+importScripts('sites.js');
+
 const ALARM_NAME = 'intention-timer';
 const NOTIFICATION_ID = 'intention-checkin';
 const MIN_MINUTES = 1;
@@ -41,8 +43,21 @@ async function stopTimer(status) {
   return update;
 }
 
-async function triggerCheckin() {
-  const { intention = '' } = await chrome.storage.local.get('intention');
+// The alarm and reconcile() can both notice an expired timer at the same
+// moment (e.g. when the alarm is what woke the worker); only check in once.
+let checkinInFlight = null;
+function triggerCheckin() {
+  if (!checkinInFlight) {
+    checkinInFlight = doCheckin().finally(() => {
+      checkinInFlight = null;
+    });
+  }
+  return checkinInFlight;
+}
+
+async function doCheckin() {
+  const { intention = '', status } = await chrome.storage.local.get(['intention', 'status']);
+  if (status !== 'running') return;
   await chrome.storage.local.set({
     status: 'checkin',
     endTime: null,
@@ -64,7 +79,7 @@ async function triggerCheckin() {
 
 // Each handler resolves with the state it wrote, so the panel can update
 // immediately instead of relying only on chrome.storage.onChanged.
-async function handleMessage(msg) {
+async function handleMessage(msg, sender) {
   switch (msg && msg.type) {
     case 'start': {
       const intention = String(msg.intention || '').trim();
@@ -80,13 +95,19 @@ async function handleMessage(msg) {
       return stopTimer('done');
     case 'cancel':
       return stopTimer('idle');
+    case 'openOptions':
+      await chrome.runtime.openOptionsPage();
+      return null;
+    case 'closeTab':
+      if (sender && sender.tab && sender.tab.id != null) await chrome.tabs.remove(sender.tab.id);
+      return null;
     default:
       throw new Error(`Unknown message type: ${msg && msg.type}`);
   }
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  handleMessage(msg).then(
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  handleMessage(msg, sender).then(
     (state) => sendResponse({ ok: true, state }),
     (err) => sendResponse({ ok: false, error: String((err && err.message) || err) })
   );
@@ -107,13 +128,23 @@ chrome.notifications.onClicked.addListener((id) => {
   if (id === NOTIFICATION_ID) chrome.notifications.clear(id);
 });
 
-// Toolbar button toggles the floating panel in every tab.
-chrome.action.onClicked.addListener(async () => {
+// Toolbar button shows/hides the panel in the current tab (the panel decides
+// whether that also applies to other tabs). Pages the content script can't run
+// on (chrome://, the Web Store) fall back to the global on/off switch.
+chrome.action.onClicked.addListener(async (tab) => {
+  try {
+    if (tab && tab.id != null) {
+      const res = await chrome.tabs.sendMessage(tab.id, { type: 'toggle' });
+      if (res && res.ok) return;
+    }
+  } catch (e) {
+    // No panel in this tab; fall through.
+  }
   const { panelVisible = true } = await chrome.storage.local.get('panelVisible');
   await chrome.storage.local.set({ panelVisible: !panelVisible, minimized: false });
 });
 
-// If the browser was closed while a timer was running, reconcile on startup.
+// If the browser was closed or asleep while a timer was running, reconcile.
 async function reconcile() {
   const { status, endTime } = await chrome.storage.local.get(['status', 'endTime']);
   if (status !== 'running') return;
@@ -125,5 +156,39 @@ async function reconcile() {
   if (!existing) await chrome.alarms.create(ALARM_NAME, { when: endTime });
 }
 
+// Fill in settings that don't exist yet (first install, or an update from a
+// version without the watched-site list).
+async function ensureSettings() {
+  const stored = await chrome.storage.local.get(['watchedSites', 'showOnAllSites', 'gateWatched']);
+  const update = {};
+  if (!Array.isArray(stored.watchedSites)) update.watchedSites = [...IntentionSites.DEFAULT_SITES];
+  if (typeof stored.showOnAllSites !== 'boolean') update.showOnAllSites = true;
+  if (typeof stored.gateWatched !== 'boolean') update.gateWatched = false;
+  if (Object.keys(update).length) await chrome.storage.local.set(update);
+}
+
+// Content scripts declared in the manifest only reach pages loaded after
+// install. Inject into tabs that were already open (or whose panel was
+// orphaned by an update) so the panel shows up without a manual reload.
+async function injectIntoOpenTabs() {
+  const tabs = await chrome.tabs.query({});
+  await Promise.all(
+    tabs.map((tab) =>
+      tab.id == null || tab.discarded
+        ? null
+        : chrome.scripting
+            .executeScript({ target: { tabId: tab.id }, files: ['sites.js', 'content.js'] })
+            .catch(() => {}) // chrome:// pages, the Web Store, error pages, etc.
+    )
+  );
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  await ensureSettings();
+  await reconcile();
+  await injectIntoOpenTabs();
+});
 chrome.runtime.onStartup.addListener(reconcile);
-chrome.runtime.onInstalled.addListener(reconcile);
+// The worker also wakes for alarms and messages; a cheap check each time keeps
+// the timer honest if an alarm was lost (e.g. the machine slept through it).
+reconcile();
