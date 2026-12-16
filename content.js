@@ -3,8 +3,20 @@
 // State is shared across all tabs through chrome.storage.local.
 
 (() => {
-  if (window.top !== window || window.__intentionSetterLoaded) return;
-  window.__intentionSetterLoaded = true;
+  if (window.top !== window) return;
+
+  // A previous copy of this script may already be here: either a live one (the
+  // manifest injection and the install-time injection raced) or an orphan left
+  // behind by an extension update, whose chrome.* APIs no longer work. Either
+  // way, the newest copy takes over.
+  try {
+    if (window.__intentionSetter) window.__intentionSetter.teardown();
+  } catch (e) {
+    // The old instance belongs to a dead context; its DOM is removed below.
+  }
+  document.querySelectorAll('intention-setter-root').forEach((node) => node.remove());
+
+  const { DEFAULT_SITES, normalizeSite, matchSite } = self.IntentionSites;
 
   const DEFAULTS = {
     panelVisible: true,
@@ -14,17 +26,34 @@
     durationMin: 25,
     status: 'idle', // 'idle' | 'running' | 'checkin' | 'done'
     endTime: null,
-    todos: [] // [{ id, text, done }]
+    todos: [], // [{ id, text, done }]
+    watchedSites: DEFAULT_SITES,
+    showOnAllSites: true, // false = only pop up on watched sites (and for check-ins)
+    gateWatched: false // dim watched sites until an intention is running
   };
 
   // How long to wait for the background service worker before telling the user.
   const RESPONSE_TIMEOUT_MS = 5000;
   const SERVICE_DOWN_MSG =
     'Timer service is not running. Open chrome://extensions, reload Intention Setter, then refresh this page.';
+  const WATCHDOG_MS = 2000;
 
   let state = { ...DEFAULTS };
+  let loaded = false;
   let tickTimer = null;
+  let watchdog = null;
+  let observer = null;
   let pending = false;
+  let torndown = false;
+
+  // Per-page (not shared) overrides. They reset on every page load, which is
+  // what makes the panel pop up again each time a watched site is opened.
+  const local = {
+    hidden: false, // user closed the panel in this tab
+    shown: false, // user opened the panel in this tab via the toolbar
+    minimized: null, // null = follow the shared setting
+    nudgeDismissed: false // "is this part of your intention?" answered
+  };
 
   // ---------- Storage / messaging helpers ----------
 
@@ -95,29 +124,51 @@
     }
   }
 
+  // Fire-and-forget command that doesn't touch the timer buttons.
+  function sendSimple(message) {
+    if (!contextAlive()) return;
+    try {
+      chrome.runtime.sendMessage(message, () => void chrome.runtime.lastError);
+    } catch (e) {
+      // Context went away; nothing useful to do.
+    }
+  }
+
   // ---------- DOM ----------
 
   // A custom element (not a <div>) so site rules that target divs - e.g. hiding
-  // empty divs on YouTube/GitHub - never match the panel host.
+  // empty divs on YouTube/GitHub - never match the panel host. It is mounted on
+  // <html> rather than <body> so apps that re-render or replace <body> can't
+  // take it with them.
   const host = document.createElement('intention-setter-root');
   host.id = 'intention-setter-root';
-  host.style.cssText =
-    'all: initial; position: fixed; z-index: 2147483647; right: 16px; bottom: 16px;';
+  host.style.cssText = 'all: initial;';
   const shadow = host.attachShadow({ mode: 'open' });
 
   shadow.innerHTML = `
     <style>
       :host { all: initial; }
       * { box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      .wrap.gated {
+        position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+        background: rgba(17, 24, 39, .6); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+      }
       .panel {
         width: 280px; background: #ffffff; color: #1f2937; border-radius: 12px;
         box-shadow: 0 10px 30px rgba(0,0,0,.25); font-size: 13px; line-height: 1.4;
         overflow: hidden; border: 1px solid #e5e7eb;
       }
+      .gated .panel { width: 340px; }
+      .panel.attention { animation: attention 1.2s ease-out 2; }
+      @keyframes attention {
+        0% { box-shadow: 0 0 0 0 rgba(79,70,229,.7), 0 10px 30px rgba(0,0,0,.25); }
+        100% { box-shadow: 0 0 0 14px rgba(79,70,229,0), 0 10px 30px rgba(0,0,0,.25); }
+      }
       .header {
         display: flex; align-items: center; gap: 6px; padding: 8px 10px;
         background: #4f46e5; color: #fff; cursor: move; user-select: none;
       }
+      .gated .header { cursor: default; }
       .header .title { flex: 1; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .header button {
         background: transparent; border: 0; color: #fff; font-size: 16px; cursor: pointer;
@@ -144,6 +195,10 @@
       .countdown { font-size: 28px; font-variant-numeric: tabular-nums; font-weight: 700; text-align: center; }
       .checkin { background: #fef3c7; border: 1px solid #f59e0b; border-radius: 8px; padding: 8px; }
       .done-msg { background: #dcfce7; border: 1px solid #22c55e; border-radius: 8px; padding: 8px; }
+      .site-prompt, .nudge {
+        background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 8px; padding: 8px; color: #312e81;
+      }
+      .nudge .row { margin-top: 6px; }
       .error {
         color: #b91c1c; font-size: 12px; background: #fef2f2; border: 1px solid #fecaca;
         border-radius: 6px; padding: 6px 8px;
@@ -157,61 +212,78 @@
       li button:hover { color: #b91c1c; }
       .muted { color: #6b7280; font-size: 12px; }
       .link { background: none; border: 0; color: #4f46e5; cursor: pointer; font-size: 12px; padding: 0; text-align: left; }
+      .link:hover { text-decoration: underline; }
+      .footer { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid #f3f4f6; padding-top: 8px; }
       [hidden] { display: none !important; }
     </style>
-    <div class="panel" part="panel">
-      <div class="header">
-        <span class="title">Intention Setter</span>
-        <button class="min-btn" title="Minimize">&#8211;</button>
-        <button class="close-btn" title="Hide (reopen from the toolbar icon)">&times;</button>
-      </div>
-      <div class="body">
-        <div class="view-setup">
-          <div class="done-msg" hidden></div>
-          <div class="section-label">Set your intention</div>
-          <div class="row" style="margin-top:6px">
-            <input type="text" class="intention-input" maxlength="200" placeholder="What do you intend to do?" />
-          </div>
-          <div class="row" style="margin-top:6px">
-            <input type="number" class="minutes-input" min="1" max="600" step="1" />
-            <span class="muted">minutes</span>
-            <span style="flex:1"></span>
-            <button class="btn start-btn">Start</button>
-          </div>
+    <div class="wrap">
+      <div class="panel" part="panel">
+        <div class="header">
+          <span class="title">Intention Setter</span>
+          <button class="min-btn" title="Minimize">&#8211;</button>
+          <button class="close-btn" title="Hide (reopen from the toolbar icon)">&times;</button>
         </div>
-
-        <div class="view-running" hidden>
-          <div class="section-label">Current intention</div>
-          <div class="intention-text running-intention"></div>
-          <div class="countdown">00:00</div>
-          <div class="row">
-            <button class="btn complete-btn">Done early</button>
-            <button class="btn secondary cancel-btn">Cancel</button>
+        <div class="body">
+          <div class="view-setup">
+            <div class="done-msg" hidden></div>
+            <div class="site-prompt" hidden></div>
+            <div class="section-label setup-label">Set your intention</div>
+            <div class="row" style="margin-top:6px">
+              <input type="text" class="intention-input" maxlength="200" placeholder="What do you intend to do?" />
+            </div>
+            <div class="row" style="margin-top:6px">
+              <input type="number" class="minutes-input" min="1" max="600" step="1" />
+              <span class="muted">minutes</span>
+              <span style="flex:1"></span>
+              <button class="btn start-btn">Start</button>
+            </div>
           </div>
-        </div>
 
-        <div class="view-checkin checkin" hidden>
-          <div><strong>Time's up!</strong> Did you complete your intention?</div>
-          <div class="intention-text checkin-intention" style="margin:6px 0"></div>
-          <div class="row" style="flex-wrap:wrap">
-            <button class="btn yes-btn">Yes!</button>
-            <button class="btn secondary extend-5">+5 min</button>
-            <button class="btn secondary extend-15">+15 min</button>
-            <button class="btn secondary end-btn">No, end</button>
+          <div class="view-running" hidden>
+            <div class="nudge" hidden>
+              <div class="nudge-text"></div>
+              <div class="row">
+                <button class="btn nudge-yes">Yes, continue</button>
+                <button class="btn secondary nudge-close">Close tab</button>
+              </div>
+            </div>
+            <div class="section-label">Current intention</div>
+            <div class="intention-text running-intention"></div>
+            <div class="countdown">00:00</div>
+            <div class="row">
+              <button class="btn complete-btn">Done early</button>
+              <button class="btn secondary cancel-btn">Cancel</button>
+            </div>
           </div>
-        </div>
 
-        <div class="error" role="alert"></div>
-
-        <div class="todos">
-          <div class="section-label">To-do list</div>
-          <div class="row" style="margin:6px 0">
-            <input type="text" class="todo-input" maxlength="200" placeholder="Add a task" />
-            <button class="btn add-todo">Add</button>
+          <div class="view-checkin checkin" hidden>
+            <div><strong>Time's up!</strong> Did you complete your intention?</div>
+            <div class="intention-text checkin-intention" style="margin:6px 0"></div>
+            <div class="row" style="flex-wrap:wrap">
+              <button class="btn yes-btn">Yes!</button>
+              <button class="btn secondary extend-5">+5 min</button>
+              <button class="btn secondary extend-15">+15 min</button>
+              <button class="btn secondary end-btn">No, end</button>
+            </div>
           </div>
-          <ul class="todo-list"></ul>
-          <div class="muted empty-todos">No tasks yet.</div>
-          <button class="link clear-done" hidden>Clear completed</button>
+
+          <div class="error" role="alert"></div>
+
+          <div class="todos">
+            <div class="section-label">To-do list</div>
+            <div class="row" style="margin:6px 0">
+              <input type="text" class="todo-input" maxlength="200" placeholder="Add a task" />
+              <button class="btn add-todo">Add</button>
+            </div>
+            <ul class="todo-list"></ul>
+            <div class="muted empty-todos">No tasks yet.</div>
+            <button class="link clear-done" hidden>Clear completed</button>
+          </div>
+
+          <div class="footer">
+            <button class="link watch-toggle"></button>
+            <button class="link settings-link">Settings</button>
+          </div>
         </div>
       </div>
     </div>
@@ -219,6 +291,7 @@
 
   const $ = (sel) => shadow.querySelector(sel);
   const el = {
+    wrap: $('.wrap'),
     panel: $('.panel'),
     header: $('.header'),
     title: $('.title'),
@@ -228,9 +301,15 @@
     viewRunning: $('.view-running'),
     viewCheckin: $('.view-checkin'),
     doneMsg: $('.done-msg'),
+    sitePrompt: $('.site-prompt'),
+    setupLabel: $('.setup-label'),
     intentionInput: $('.intention-input'),
     minutesInput: $('.minutes-input'),
     startBtn: $('.start-btn'),
+    nudge: $('.nudge'),
+    nudgeText: $('.nudge-text'),
+    nudgeYes: $('.nudge-yes'),
+    nudgeClose: $('.nudge-close'),
     runningIntention: $('.running-intention'),
     countdown: $('.countdown'),
     completeBtn: $('.complete-btn'),
@@ -245,7 +324,9 @@
     addTodo: $('.add-todo'),
     todoList: $('.todo-list'),
     emptyTodos: $('.empty-todos'),
-    clearDone: $('.clear-done')
+    clearDone: $('.clear-done'),
+    watchToggle: $('.watch-toggle'),
+    settingsLink: $('.settings-link')
   };
 
   const timerButtons = [
@@ -262,6 +343,43 @@
   ['keydown', 'keyup', 'keypress'].forEach((type) =>
     shadow.addEventListener(type, (e) => e.stopPropagation())
   );
+
+  // ---------- Derived state ----------
+
+  function watchedEntry() {
+    return matchSite(location.hostname, state.watchedSites);
+  }
+
+  function siteLabel() {
+    return location.hostname.replace(/^www\./, '');
+  }
+
+  function isGated() {
+    return Boolean(
+      state.gateWatched &&
+        watchedEntry() &&
+        (state.status === 'idle' || state.status === 'done')
+    );
+  }
+
+  function isVisibleHere() {
+    if (isGated()) return true; // can't be dismissed; set an intention or change settings
+    if (local.hidden) return false;
+    if (local.shown) return true;
+    if (state.status === 'checkin') return true;
+    if (watchedEntry()) return true;
+    return Boolean(state.showOnAllSites && state.panelVisible);
+  }
+
+  function showNudge() {
+    return Boolean(watchedEntry() && state.status === 'running' && !local.nudgeDismissed);
+  }
+
+  function isMinimized() {
+    if (isGated() || showNudge() || state.status === 'checkin') return false;
+    if (local.minimized !== null) return local.minimized;
+    return Boolean(state.minimized);
+  }
 
   // ---------- Rendering ----------
 
@@ -283,41 +401,86 @@
     timerButtons.forEach((btn) => {
       btn.disabled = value;
     });
-    el.startBtn.textContent = value ? 'Starting\u2026' : 'Start';
+    el.startBtn.textContent = value ? 'Starting…' : 'Start';
   }
 
   function updateCountdown() {
     if (state.status !== 'running' || !state.endTime) return;
     const text = formatRemaining(state.endTime - Date.now());
     el.countdown.textContent = text;
-    if (state.minimized) el.title.textContent = `${text} - ${state.intention}`;
+    if (isMinimized()) el.title.textContent = `${text} - ${state.intention}`;
   }
 
-  function render() {
-    // Always set an explicit, !important value: clearing it ('') lets page
+  function setHostStyle(prop, value) {
+    host.style.setProperty(prop, value, 'important');
+  }
+
+  function layoutHost(visible, gated) {
+    // Always set explicit, !important values: clearing them lets page
     // stylesheets decide, and some sites (YouTube, GitHub) then hide the panel.
-    host.style.setProperty('display', state.panelVisible ? 'block' : 'none', 'important');
-
-    // Position
-    if (state.position) {
+    setHostStyle('display', visible ? 'block' : 'none');
+    setHostStyle('position', 'fixed');
+    setHostStyle('z-index', '2147483647');
+    if (gated) {
+      ['left', 'top', 'right', 'bottom'].forEach((p) => setHostStyle(p, '0'));
+    } else if (state.position) {
       const { left, top } = clampToViewport(state.position.left, state.position.top);
-      host.style.left = `${left}px`;
-      host.style.top = `${top}px`;
-      host.style.right = 'auto';
-      host.style.bottom = 'auto';
+      setHostStyle('left', `${left}px`);
+      setHostStyle('top', `${top}px`);
+      setHostStyle('right', 'auto');
+      setHostStyle('bottom', 'auto');
+    } else {
+      setHostStyle('left', 'auto');
+      setHostStyle('top', 'auto');
+      setHostStyle('right', '16px');
+      setHostStyle('bottom', '16px');
     }
+  }
 
-    el.panel.classList.toggle('minimized', state.minimized);
-    el.minBtn.innerHTML = state.minimized ? '&#9634;' : '&#8211;';
-    el.minBtn.title = state.minimized ? 'Expand' : 'Minimize';
+  let wasVisible = false;
 
+  function render() {
+    if (torndown || !loaded) return;
+    const visible = isVisibleHere();
+    const gated = visible && isGated();
+    const minimized = isMinimized();
+    const watched = watchedEntry();
     const { status } = state;
+
+    el.wrap.classList.toggle('gated', gated);
+    layoutHost(visible, gated);
+
+    // Draw the eye when the panel pops up on its own on a watched site.
+    if (visible && !wasVisible && watched) {
+      el.panel.classList.remove('attention');
+      void el.panel.offsetWidth; // restart the animation
+      el.panel.classList.add('attention');
+    }
+    wasVisible = visible;
+
+    el.panel.classList.toggle('minimized', minimized);
+    el.minBtn.hidden = gated;
+    el.closeBtn.hidden = gated;
+    el.minBtn.innerHTML = minimized ? '&#9634;' : '&#8211;';
+    el.minBtn.title = minimized ? 'Expand' : 'Minimize';
+
     el.viewSetup.hidden = !(status === 'idle' || status === 'done');
     el.viewRunning.hidden = status !== 'running';
     el.viewCheckin.hidden = status !== 'checkin';
 
     el.doneMsg.hidden = status !== 'done';
-    if (status === 'done') el.doneMsg.textContent = `\u2705 Completed: ${state.intention}`;
+    if (status === 'done') el.doneMsg.textContent = `✅ Completed: ${state.intention}`;
+
+    el.sitePrompt.hidden = !watched;
+    el.setupLabel.hidden = Boolean(watched);
+    if (watched) {
+      el.sitePrompt.textContent = `You opened ${siteLabel()}. What's your intention for this visit?`;
+    }
+
+    el.nudge.hidden = !showNudge();
+    if (showNudge()) {
+      el.nudgeText.textContent = `You're on ${siteLabel()}. Is this part of your intention?`;
+    }
 
     el.runningIntention.textContent = state.intention;
     el.checkinIntention.textContent = state.intention;
@@ -325,20 +488,21 @@
     // Only fill inputs when the user isn't typing in them.
     if (shadow.activeElement !== el.minutesInput) el.minutesInput.value = state.durationMin;
 
-    if (state.minimized) {
+    if (minimized) {
       el.title.textContent =
-        status === 'checkin'
-          ? `\u23F0 Time's up - ${state.intention}`
-          : status === 'running'
+        status === 'running'
           ? `${formatRemaining(state.endTime - Date.now())} - ${state.intention}`
           : 'Intention Setter';
     } else {
       el.title.textContent = 'Intention Setter';
     }
 
+    el.watchToggle.textContent = watched ? `Stop watching ${watched}` : `Watch ${siteLabel()}`;
+    el.watchToggle.hidden = !normalizeSite(location.hostname);
+
     clearInterval(tickTimer);
     tickTimer = null;
-    if (status === 'running' && state.panelVisible) {
+    if (status === 'running' && visible && !document.hidden) {
       updateCountdown();
       tickTimer = setInterval(updateCountdown, 1000);
     }
@@ -362,7 +526,7 @@
         text.textContent = todo.text;
 
         const del = document.createElement('button');
-        del.textContent = '\u00D7';
+        del.textContent = '×';
         del.title = 'Delete task';
         del.addEventListener('click', () => deleteTodo(todo.id));
 
@@ -393,7 +557,13 @@
     // Keep the text until the timer has actually started, so nothing is lost on failure.
     send(
       { type: 'start', intention, durationMin },
-      { onSuccess: () => (el.intentionInput.value = '') }
+      {
+        onSuccess: () => {
+          el.intentionInput.value = '';
+          local.nudgeDismissed = true; // the intention was set right here
+          render();
+        }
+      }
     );
   }
 
@@ -416,6 +586,35 @@
     renderTodos();
   }
 
+  function hideHere() {
+    local.hidden = true;
+    local.shown = false;
+    // On ordinary sites closing the panel hides it everywhere, as before.
+    // On watched sites it only hides it for this visit.
+    if (!watchedEntry()) save({ panelVisible: false });
+    render();
+  }
+
+  function showHere() {
+    local.hidden = false;
+    local.shown = true;
+    local.minimized = false;
+    save({ panelVisible: true });
+    render();
+  }
+
+  function toggleWatch() {
+    const entry = watchedEntry();
+    const list = Array.isArray(state.watchedSites) ? state.watchedSites : [];
+    if (entry) {
+      save({ watchedSites: list.filter((s) => s !== entry) });
+    } else {
+      const site = normalizeSite(location.hostname);
+      if (site) save({ watchedSites: [...list, site] });
+    }
+    render();
+  }
+
   el.startBtn.addEventListener('click', startIntention);
   el.intentionInput.addEventListener('keydown', (e) => e.key === 'Enter' && startIntention());
   el.minutesInput.addEventListener('keydown', (e) => e.key === 'Enter' && startIntention());
@@ -425,6 +624,11 @@
   el.extend5.addEventListener('click', () => send({ type: 'extend', minutes: 5 }));
   el.extend15.addEventListener('click', () => send({ type: 'extend', minutes: 15 }));
   el.endBtn.addEventListener('click', () => send({ type: 'cancel' }));
+  el.nudgeYes.addEventListener('click', () => {
+    local.nudgeDismissed = true;
+    render();
+  });
+  el.nudgeClose.addEventListener('click', () => sendSimple({ type: 'closeTab' }));
   el.addTodo.addEventListener('click', addTodo);
   el.todoInput.addEventListener('keydown', (e) => e.key === 'Enter' && addTodo());
   el.clearDone.addEventListener('click', () => {
@@ -432,20 +636,21 @@
     renderTodos();
   });
   el.minBtn.addEventListener('click', () => {
-    save({ minimized: !state.minimized });
+    const next = !isMinimized();
+    local.minimized = null;
+    save({ minimized: next });
     render();
   });
-  el.closeBtn.addEventListener('click', () => {
-    save({ panelVisible: false });
-    render();
-  });
+  el.closeBtn.addEventListener('click', hideHere);
+  el.watchToggle.addEventListener('click', toggleWatch);
+  el.settingsLink.addEventListener('click', () => sendSimple({ type: 'openOptions' }));
 
   // ---------- Dragging ----------
 
   function clampToViewport(left, top) {
     const rect = host.getBoundingClientRect();
-    const w = rect.width || 280;
-    const h = rect.height || 40;
+    const w = rect.width && rect.width < window.innerWidth ? rect.width : 280;
+    const h = rect.height && rect.height < window.innerHeight ? rect.height : 40;
     const maxLeft = Math.max(0, window.innerWidth - w);
     const maxTop = Math.max(0, window.innerHeight - h);
     return {
@@ -456,7 +661,7 @@
 
   let drag = null;
   el.header.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || e.target.closest('button')) return;
+    if (e.button !== 0 || e.target.closest('button') || isGated()) return;
     const rect = host.getBoundingClientRect();
     drag = { dx: e.clientX - rect.left, dy: e.clientY - rect.top };
     el.header.setPointerCapture(e.pointerId);
@@ -465,10 +670,10 @@
   el.header.addEventListener('pointermove', (e) => {
     if (!drag) return;
     const { left, top } = clampToViewport(e.clientX - drag.dx, e.clientY - drag.dy);
-    host.style.left = `${left}px`;
-    host.style.top = `${top}px`;
-    host.style.right = 'auto';
-    host.style.bottom = 'auto';
+    setHostStyle('left', `${left}px`);
+    setHostStyle('top', `${top}px`);
+    setHostStyle('right', 'auto');
+    setHostStyle('bottom', 'auto');
   });
   el.header.addEventListener('pointerup', (e) => {
     if (!drag) return;
@@ -477,21 +682,138 @@
     const rect = host.getBoundingClientRect();
     save({ position: { left: Math.round(rect.left), top: Math.round(rect.top) } });
   });
-  window.addEventListener('resize', () => state.position && render());
 
-  // ---------- Init & sync across tabs ----------
+  // ---------- Staying mounted ----------
 
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local') return;
+  // Re-attach the panel if the page removes it (SPA re-renders, document.open,
+  // scripts that "clean up" unknown nodes). If another instance's panel is in
+  // the page, that newer instance has taken over and this one bows out.
+  function ensureMounted() {
+    if (torndown) return;
+    if (!contextAlive()) {
+      teardown(); // extension was updated/disabled; don't leave a dead panel
+      return;
+    }
+    if (host.isConnected) return;
+    if (document.querySelector('intention-setter-root')) {
+      teardown();
+      return;
+    }
+    const root = document.documentElement;
+    if (!root) return;
+    root.appendChild(host);
+    observe();
+    render();
+  }
+
+  function observe() {
+    if (observer) observer.disconnect();
+    observer = new MutationObserver(() => {
+      if (!host.isConnected) ensureMounted();
+    });
+    observer.observe(document.documentElement, { childList: true });
+  }
+
+  // Background tabs get no timers and may miss storage events while frozen or
+  // in the back/forward cache, so resync whenever the tab is shown again.
+  function refresh() {
+    if (torndown) return;
+    if (!contextAlive()) {
+      teardown();
+      return;
+    }
+    ensureMounted();
+    chrome.storage.local.get(DEFAULTS, (stored) => {
+      if (torndown || chrome.runtime.lastError) return;
+      state = { ...DEFAULTS, ...stored };
+      loaded = true;
+      render();
+    });
+  }
+
+  function onVisibility() {
+    if (document.hidden) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    } else {
+      refresh();
+    }
+  }
+
+  function onPageShow(e) {
+    if (e.persisted) refresh();
+  }
+
+  function onResize() {
+    if (state.position) render();
+  }
+
+  function onStorageChanged(changes, area) {
+    if (area !== 'local' || torndown) return;
+    const prevStatus = state.status;
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in DEFAULTS) state[key] = newValue === undefined ? DEFAULTS[key] : newValue;
     }
+    if (state.status === 'checkin' && prevStatus !== 'checkin') {
+      local.hidden = false; // time's up: always ask, even in tabs where it was closed
+    }
+    if (state.status === 'running' && prevStatus !== 'running') {
+      local.nudgeDismissed = false; // new intention: ask again on watched sites
+    }
     render();
-  });
+  }
+
+  function onMessage(msg, _sender, sendResponse) {
+    if (torndown || !msg || msg.type !== 'toggle') return;
+    if (isVisibleHere() && !isGated()) hideHere();
+    else showHere();
+    sendResponse({ ok: true });
+  }
+
+  function teardown() {
+    if (torndown) return;
+    torndown = true;
+    clearInterval(tickTimer);
+    clearInterval(watchdog);
+    if (observer) observer.disconnect();
+    host.remove();
+    document.removeEventListener('visibilitychange', onVisibility);
+    window.removeEventListener('pageshow', onPageShow);
+    window.removeEventListener('resize', onResize);
+    try {
+      chrome.storage.onChanged.removeListener(onStorageChanged);
+      chrome.runtime.onMessage.removeListener(onMessage);
+    } catch (e) {
+      // Context already invalidated.
+    }
+    if (window.__intentionSetter && window.__intentionSetter.teardown === teardown) {
+      delete window.__intentionSetter;
+    }
+  }
+
+  window.__intentionSetter = { teardown };
+
+  // ---------- Init & sync across tabs ----------
+
+  chrome.storage.onChanged.addListener(onStorageChanged);
+  chrome.runtime.onMessage.addListener(onMessage);
+  document.addEventListener('visibilitychange', onVisibility);
+  window.addEventListener('pageshow', onPageShow);
+  window.addEventListener('resize', onResize);
 
   chrome.storage.local.get(DEFAULTS, (stored) => {
+    if (torndown) return;
     state = { ...DEFAULTS, ...stored };
-    (document.body || document.documentElement).appendChild(host);
+    loaded = true;
+    // Arriving on a watched site without a running intention: open the panel
+    // fully and put the cursor in the intention box.
+    const arriving = watchedEntry() && state.status !== 'running';
+    if (arriving) local.minimized = false;
+    ensureMounted();
     render();
+    if (arriving && !document.hidden) {
+      setTimeout(() => el.intentionInput.focus({ preventScroll: true }), 0);
+    }
+    watchdog = setInterval(ensureMounted, WATCHDOG_MS);
   });
 })();
