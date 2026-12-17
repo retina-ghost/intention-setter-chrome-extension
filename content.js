@@ -1,9 +1,92 @@
-// Intention Setter - floating panel injected into each page.
+// Intention Gate - floating panel and lock screen injected into each page.
 // The UI lives in a Shadow DOM so page styles cannot break it (and vice versa).
 // State is shared across all tabs through chrome.storage.local.
 
 (() => {
-  if (window.top !== window) return;
+  function contextAlive() {
+    try {
+      return Boolean(chrome.runtime && chrome.runtime.id);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // ---------- Sub-frames: only keep embedded media paused while locked ----------
+  // (e.g. a YouTube player embedded in another site). The top frame decides
+  // whether the tab is locked; the worker relays that to every frame.
+  if (window.top !== window) {
+    try {
+      if (window.__intentionFrameGuard) window.__intentionFrameGuard.stop();
+    } catch (e) {
+      // Old copy from a dead context.
+    }
+    let gated = false;
+    let known = false; // have we heard the tab's lock state yet?
+    let asking = false;
+    let alive = true;
+    let timer = null;
+    const pauseAll = () => {
+      if (!alive || !gated) return;
+      if (!contextAlive()) {
+        stop();
+        return;
+      }
+      document.querySelectorAll('video, audio').forEach((m) => {
+        if (!m.paused) m.pause();
+      });
+    };
+    // Only ask the worker when something actually plays, so pages full of
+    // ad iframes don't wake it once per frame.
+    const askState = () => {
+      if (known || asking || !contextAlive()) return;
+      asking = true;
+      try {
+        chrome.runtime.sendMessage({ type: 'gateState' }, (res) => {
+          asking = false;
+          if (chrome.runtime.lastError) return;
+          if (res && res.ok && res.state && !known) setGated(res.state.gated);
+        });
+      } catch (e) {
+        asking = false;
+      }
+    };
+    const onPlay = (e) => {
+      if (!alive) return;
+      if (!known) {
+        askState();
+        return;
+      }
+      if (!gated) return;
+      const target = e.composedPath()[0];
+      if (target && typeof target.pause === 'function') target.pause();
+    };
+    const setGated = (value) => {
+      known = true;
+      gated = Boolean(value);
+      clearInterval(timer);
+      timer = gated ? setInterval(pauseAll, 1000) : null;
+      pauseAll();
+    };
+    const onMessage = (msg) => {
+      if (alive && msg && msg.type === 'media') setGated(msg.gated);
+    };
+    function stop() {
+      alive = false;
+      clearInterval(timer);
+      document.removeEventListener('play', onPlay, true);
+      try {
+        chrome.runtime.onMessage.removeListener(onMessage);
+      } catch (e) {
+        // Context already gone.
+      }
+    }
+    document.addEventListener('play', onPlay, true);
+    chrome.runtime.onMessage.addListener(onMessage);
+    window.__intentionFrameGuard = { stop };
+    // Media that autoplayed before this script ran.
+    if ([...document.querySelectorAll('video, audio')].some((m) => !m.paused)) askState();
+    return;
+  }
 
   // A previous copy of this script may already be here: either a live one (the
   // manifest injection and the install-time injection raced) or an orphan left
@@ -16,7 +99,7 @@
   }
   document.querySelectorAll('intention-setter-root').forEach((node) => node.remove());
 
-  const { DEFAULT_SITES, normalizeSite, matchSite } = self.IntentionSites;
+  const { DEFAULT_SITES, normalizeSite, matchSite, checkIntention } = self.IntentionSites;
 
   const DEFAULTS = {
     panelVisible: true,
@@ -29,14 +112,18 @@
     todos: [], // [{ id, text, done }]
     watchedSites: DEFAULT_SITES,
     showOnAllSites: true, // false = only pop up on watched sites (and for check-ins)
-    gateWatched: false // dim watched sites until an intention is running
+    gateMode: 'all', // lock pages without a running intention: 'all' | 'watched' | 'off'
+    allowedSites: [] // never locked in 'all' mode
   };
 
   // How long to wait for the background service worker before telling the user.
   const RESPONSE_TIMEOUT_MS = 5000;
   const SERVICE_DOWN_MSG =
-    'Timer service is not running. Open chrome://extensions, reload Intention Setter, then refresh this page.';
+    'Timer service is not running. Open chrome://extensions, reload Intention Gate, then refresh this page.';
   const WATCHDOG_MS = 2000;
+  // The lock screen's Start button waits this long, so the intention is a
+  // decision rather than a reflex.
+  const PAUSE_MS = 3000;
 
   let state = { ...DEFAULTS };
   let loaded = false;
@@ -45,6 +132,10 @@
   let observer = null;
   let pending = false;
   let torndown = false;
+  let gateSince = 0; // when the lock screen was last put in front of the user
+  let pauseTimer = null;
+  let mediaTimer = null;
+  let reportedGate = null; // last lock state sent to the worker
 
   // Per-page (not shared) overrides. They reset on every page load, which is
   // what makes the panel pop up again each time a watched site is opened.
@@ -56,14 +147,6 @@
   };
 
   // ---------- Storage / messaging helpers ----------
-
-  function contextAlive() {
-    try {
-      return Boolean(chrome.runtime && chrome.runtime.id);
-    } catch (e) {
-      return false;
-    }
-  }
 
   function save(partial) {
     if (!contextAlive()) return;
@@ -151,14 +234,19 @@
       * { box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
       .wrap.gated {
         position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-        background: rgba(17, 24, 39, .6); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+        background: rgba(31, 41, 55, .55);
+        backdrop-filter: grayscale(1) blur(4px); -webkit-backdrop-filter: grayscale(1) blur(4px);
       }
+      .gated .footer { display: none; }
+      .gated .todo-list span { cursor: pointer; }
+      .gated .todo-list span:hover { color: #4f46e5; }
+      .lock-note { font-size: 12px; color: #6b7280; }
       .panel {
         width: 280px; background: #ffffff; color: #1f2937; border-radius: 12px;
         box-shadow: 0 10px 30px rgba(0,0,0,.25); font-size: 13px; line-height: 1.4;
         overflow: hidden; border: 1px solid #e5e7eb;
       }
-      .gated .panel { width: 340px; }
+      .gated .panel { width: 360px; }
       .panel.attention { animation: attention 1.2s ease-out 2; }
       @keyframes attention {
         0% { box-shadow: 0 0 0 0 rgba(79,70,229,.7), 0 10px 30px rgba(0,0,0,.25); }
@@ -219,7 +307,7 @@
     <div class="wrap">
       <div class="panel" part="panel">
         <div class="header">
-          <span class="title">Intention Setter</span>
+          <span class="title">Intention Gate</span>
           <button class="min-btn" title="Minimize">&#8211;</button>
           <button class="close-btn" title="Hide (reopen from the toolbar icon)">&times;</button>
         </div>
@@ -237,6 +325,7 @@
               <span style="flex:1"></span>
               <button class="btn start-btn">Start</button>
             </div>
+            <div class="lock-note" style="margin-top:6px" hidden></div>
           </div>
 
           <div class="view-running" hidden>
@@ -306,6 +395,7 @@
     intentionInput: $('.intention-input'),
     minutesInput: $('.minutes-input'),
     startBtn: $('.start-btn'),
+    lockNote: $('.lock-note'),
     nudge: $('.nudge'),
     nudgeText: $('.nudge-text'),
     nudgeYes: $('.nudge-yes'),
@@ -354,12 +444,17 @@
     return location.hostname.replace(/^www\./, '');
   }
 
+  // Does the lock screen apply to this site at all?
+  function lockApplies() {
+    if (state.gateMode === 'off') return false;
+    if (state.gateMode === 'watched') return Boolean(watchedEntry());
+    return !matchSite(location.hostname, state.allowedSites);
+  }
+
+  // Locked whenever no intention is running: before one is set, after it is
+  // finished or cancelled, and at check-in until you extend or answer.
   function isGated() {
-    return Boolean(
-      state.gateWatched &&
-        watchedEntry() &&
-        (state.status === 'idle' || state.status === 'done')
-    );
+    return Boolean(loaded && lockApplies() && state.status !== 'running');
   }
 
   function isVisibleHere() {
@@ -402,6 +497,23 @@
       btn.disabled = value;
     });
     el.startBtn.textContent = value ? 'Starting…' : 'Start';
+    if (!value) updateStartPause();
+  }
+
+  // On the lock screen, hold the Start button for a few seconds.
+  function updateStartPause() {
+    clearTimeout(pauseTimer);
+    pauseTimer = null;
+    if (pending) return;
+    const left = isGated() ? gateSince + PAUSE_MS - Date.now() : 0;
+    if (left > 0) {
+      el.startBtn.disabled = true;
+      el.startBtn.textContent = `Start (${Math.ceil(left / 1000)})`;
+      pauseTimer = setTimeout(updateStartPause, Math.min(left, 250));
+    } else {
+      el.startBtn.disabled = false;
+      el.startBtn.textContent = 'Start';
+    }
   }
 
   function updateCountdown() {
@@ -449,6 +561,7 @@
 
     el.wrap.classList.toggle('gated', gated);
     layoutHost(visible, gated);
+    applyLock(gated);
 
     // Draw the eye when the panel pops up on its own on a watched site.
     if (visible && !wasVisible && watched) {
@@ -471,11 +584,19 @@
     el.doneMsg.hidden = status !== 'done';
     if (status === 'done') el.doneMsg.textContent = `✅ Completed: ${state.intention}`;
 
-    el.sitePrompt.hidden = !watched;
-    el.setupLabel.hidden = Boolean(watched);
-    if (watched) {
+    el.sitePrompt.hidden = !(watched || gated);
+    el.setupLabel.hidden = Boolean(watched || gated);
+    if (gated) {
+      el.sitePrompt.textContent = watched
+        ? `You opened ${siteLabel()}. It stays locked until you say what you're actually here to do.`
+        : "This page is locked until you say what you're actually doing right now.";
+    } else if (watched) {
       el.sitePrompt.textContent = `You opened ${siteLabel()}. What's your intention for this visit?`;
     }
+    el.lockNote.hidden = !gated;
+    el.lockNote.textContent = state.todos.length
+      ? 'Be concrete. Tip: click a task below to use it.'
+      : 'Be concrete, e.g. "Reply to Sam\'s email" or "Watch lecture 4".';
 
     el.nudge.hidden = !showNudge();
     if (showNudge()) {
@@ -492,9 +613,9 @@
       el.title.textContent =
         status === 'running'
           ? `${formatRemaining(state.endTime - Date.now())} - ${state.intention}`
-          : 'Intention Setter';
+          : 'Intention Gate';
     } else {
-      el.title.textContent = 'Intention Setter';
+      el.title.textContent = 'Intention Gate';
     }
 
     el.watchToggle.textContent = watched ? `Stop watching ${watched}` : `Watch ${siteLabel()}`;
@@ -508,6 +629,7 @@
     }
 
     renderTodos();
+    updateStartPause();
   }
 
   function renderTodos() {
@@ -524,6 +646,12 @@
 
         const text = document.createElement('span');
         text.textContent = todo.text;
+        text.title = 'Use as intention';
+        text.addEventListener('click', () => {
+          if (el.viewSetup.hidden || todo.done) return;
+          el.intentionInput.value = todo.text;
+          el.intentionInput.focus();
+        });
 
         const del = document.createElement('button');
         del.textContent = '×';
@@ -542,13 +670,15 @@
 
   function startIntention() {
     if (pending) return;
-    const intention = el.intentionInput.value.trim();
+    const intention = el.intentionInput.value.trim().replace(/\s+/g, ' ');
     const durationMin = Number(el.minutesInput.value);
-    if (!intention) {
-      showError('Please enter an intention.');
+    const problem = checkIntention(intention);
+    if (problem) {
+      showError(problem);
       el.intentionInput.focus();
       return;
     }
+    if (el.startBtn.disabled) return; // still in the lock screen's pause
     if (!Number.isFinite(durationMin) || durationMin < 1 || durationMin > 600) {
       showError('Minutes must be between 1 and 600.');
       el.minutesInput.focus();
@@ -683,6 +813,97 @@
     save({ position: { left: Math.round(rect.left), top: Math.round(rect.top) } });
   });
 
+  // ---------- Lock screen ----------
+
+  function pauseMedia() {
+    document.querySelectorAll('video, audio').forEach((m) => {
+      try {
+        if (!m.paused) m.pause();
+      } catch (e) {
+        // Ignore elements that refuse to pause.
+      }
+    });
+  }
+
+  function focusLock() {
+    if (document.hidden || !isGated()) return;
+    const target = state.status === 'checkin' ? el.yesBtn : el.intentionInput;
+    if (shadow.activeElement !== target) target.focus({ preventScroll: true });
+  }
+
+  // Runs on every render; only acts when the lock turns on or off.
+  function applyLock(gated) {
+    if (gated) {
+      if (!mediaTimer) {
+        gateSince = Date.now();
+        pauseMedia();
+        mediaTimer = setInterval(pauseMedia, 1000);
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        setTimeout(focusLock, 0);
+      }
+    } else if (mediaTimer) {
+      clearInterval(mediaTimer);
+      mediaTimer = null;
+    }
+    if (reportedGate !== gated) {
+      reportedGate = gated;
+      sendSimple({ type: 'gate', gated }); // the worker mutes/unmutes the tab
+    }
+  }
+
+  // Media started while locked (autoplay, a script, the next video) is paused.
+  function onMediaPlay(e) {
+    if (!isGated()) return;
+    const target = e.composedPath()[0];
+    if (target && typeof target.pause === 'function') target.pause();
+  }
+
+  const fromPanel = (e) => e.composedPath().includes(host);
+
+  // Keep keyboard shortcuts (space to play, j/k to scroll...) away from the page.
+  function onPageKey(e) {
+    if (!isGated() || fromPanel(e)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.type === 'keydown') focusLock();
+  }
+
+  function onPageFocus(e) {
+    // Deferred so a page that fights back for focus cannot recurse.
+    if (isGated() && !fromPanel(e)) setTimeout(focusLock, 0);
+  }
+
+  // The overlay is fixed, so wheel/touch scrolling would reach the page.
+  function onOverlayScroll(e) {
+    if (!isGated()) return;
+    if (e.composedPath().includes(el.panel)) return; // the panel itself may scroll
+    e.preventDefault();
+  }
+
+  // Clicking the grey area must not pull focus out of the intention box.
+  function onOverlayPointer(e) {
+    if (!isGated() || e.composedPath().includes(el.panel)) return;
+    e.preventDefault();
+    focusLock();
+  }
+
+  const KEY_EVENTS = ['keydown', 'keyup', 'keypress'];
+
+  function addLockListeners() {
+    document.addEventListener('play', onMediaPlay, true);
+    KEY_EVENTS.forEach((t) => window.addEventListener(t, onPageKey, true));
+    window.addEventListener('focusin', onPageFocus, true);
+    el.wrap.addEventListener('wheel', onOverlayScroll, { passive: false });
+    el.wrap.addEventListener('touchmove', onOverlayScroll, { passive: false });
+    el.wrap.addEventListener('mousedown', onOverlayPointer);
+  }
+
+  function removeLockListeners() {
+    document.removeEventListener('play', onMediaPlay, true);
+    KEY_EVENTS.forEach((t) => window.removeEventListener(t, onPageKey, true));
+    window.removeEventListener('focusin', onPageFocus, true);
+  }
+
   // ---------- Staying mounted ----------
 
   // Re-attach the panel if the page removes it (SPA re-renders, document.open,
@@ -736,6 +957,7 @@
       clearInterval(tickTimer);
       tickTimer = null;
     } else {
+      gateSince = Date.now(); // restart the lock screen's pause when you look at it
       refresh();
     }
   }
@@ -750,6 +972,7 @@
 
   function onStorageChanged(changes, area) {
     if (area !== 'local' || torndown) return;
+    if (!Object.keys(changes).some((key) => key in DEFAULTS)) return;
     const prevStatus = state.status;
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in DEFAULTS) state[key] = newValue === undefined ? DEFAULTS[key] : newValue;
@@ -775,7 +998,10 @@
     torndown = true;
     clearInterval(tickTimer);
     clearInterval(watchdog);
+    clearInterval(mediaTimer);
+    clearTimeout(pauseTimer);
     if (observer) observer.disconnect();
+    removeLockListeners();
     host.remove();
     document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('pageshow', onPageShow);
@@ -800,6 +1026,7 @@
   document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('pageshow', onPageShow);
   window.addEventListener('resize', onResize);
+  addLockListeners();
 
   chrome.storage.local.get(DEFAULTS, (stored) => {
     if (torndown) return;

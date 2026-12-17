@@ -1,4 +1,4 @@
-// Intention Setter - background service worker.
+// Intention Gate - background service worker.
 // Owns the timer (chrome.alarms) so it keeps running across tabs, page reloads,
 // and service-worker restarts. All UI state lives in chrome.storage.local.
 //
@@ -82,8 +82,9 @@ async function doCheckin() {
 async function handleMessage(msg, sender) {
   switch (msg && msg.type) {
     case 'start': {
-      const intention = String(msg.intention || '').trim();
-      if (!intention) throw new Error('Please enter an intention.');
+      const intention = String(msg.intention || '').trim().replace(/\s+/g, ' ');
+      const problem = IntentionSites.checkIntention(intention);
+      if (problem) throw new Error(problem);
       return startTimer(msg.durationMin, {
         intention,
         durationMin: clampMinutes(msg.durationMin)
@@ -98,6 +99,16 @@ async function handleMessage(msg, sender) {
     case 'openOptions':
       await chrome.runtime.openOptionsPage();
       return null;
+    case 'gate':
+      if (sender && sender.tab && sender.tab.id != null && sender.frameId === 0) {
+        await setTabGated(sender.tab.id, Boolean(msg.gated));
+      }
+      return null;
+    case 'gateState': {
+      const tabId = sender && sender.tab && sender.tab.id;
+      const { gatedTabs = {} } = await chrome.storage.local.get('gatedTabs');
+      return { gated: Boolean(tabId != null && gatedTabs[tabId]) };
+    }
     case 'closeTab':
       if (sender && sender.tab && sender.tab.id != null) await chrome.tabs.remove(sender.tab.id);
       return null;
@@ -126,6 +137,55 @@ chrome.notifications.onButtonClicked.addListener((id, buttonIndex) => {
 
 chrome.notifications.onClicked.addListener((id) => {
   if (id === NOTIFICATION_ID) chrome.notifications.clear(id);
+});
+
+// ---------- Lock screen: silence the tab while it is locked ----------
+// The page pauses its own <video>/<audio>; muting the tab also catches Web
+// Audio, detached Audio() objects and anything the page restarts. Frames
+// (e.g. embedded YouTube players) are told to pause their media too.
+// Kept in local storage (not session) so an extension update can't forget
+// which tabs it muted; tab ids are reset at browser startup, so is this.
+
+let gateQueue = Promise.resolve();
+function setTabGated(tabId, gated) {
+  // Serialise per-worker so quick lock/unlock flips can't interleave.
+  gateQueue = gateQueue.then(() => applyGate(tabId, gated)).catch(() => {});
+  return gateQueue;
+}
+
+async function applyGate(tabId, gated) {
+  const { gatedTabs = {}, mutedByUs = {} } = await chrome.storage.local.get(['gatedTabs', 'mutedByUs']);
+  // Every page load reports its state; skip the write when nothing changes.
+  if (!gated && !gatedTabs[tabId] && !mutedByUs[tabId]) return;
+  if (gated) {
+    gatedTabs[tabId] = true;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (!(tab.mutedInfo && tab.mutedInfo.muted)) {
+        await chrome.tabs.update(tabId, { muted: true });
+        mutedByUs[tabId] = true;
+      }
+    } catch (e) {
+      // Tab closed meanwhile.
+    }
+  } else {
+    delete gatedTabs[tabId];
+    if (mutedByUs[tabId]) {
+      delete mutedByUs[tabId];
+      await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+    }
+  }
+  await chrome.storage.local.set({ gatedTabs, mutedByUs });
+  // Every frame in the tab gets this; the top frame ignores it.
+  chrome.tabs.sendMessage(tabId, { type: 'media', gated }).catch(() => {});
+}
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  const { gatedTabs = {}, mutedByUs = {} } = await chrome.storage.local.get(['gatedTabs', 'mutedByUs']);
+  if (!(tabId in gatedTabs) && !(tabId in mutedByUs)) return;
+  delete gatedTabs[tabId];
+  delete mutedByUs[tabId];
+  await chrome.storage.local.set({ gatedTabs, mutedByUs });
 });
 
 // Toolbar button shows/hides the panel in the current tab (the panel decides
@@ -159,11 +219,12 @@ async function reconcile() {
 // Fill in settings that don't exist yet (first install, or an update from a
 // version without the watched-site list).
 async function ensureSettings() {
-  const stored = await chrome.storage.local.get(['watchedSites', 'showOnAllSites', 'gateWatched']);
+  const stored = await chrome.storage.local.get(['watchedSites', 'showOnAllSites', 'gateMode', 'allowedSites']);
   const update = {};
   if (!Array.isArray(stored.watchedSites)) update.watchedSites = [...IntentionSites.DEFAULT_SITES];
+  if (!Array.isArray(stored.allowedSites)) update.allowedSites = [];
   if (typeof stored.showOnAllSites !== 'boolean') update.showOnAllSites = true;
-  if (typeof stored.gateWatched !== 'boolean') update.gateWatched = false;
+  if (!['all', 'watched', 'off'].includes(stored.gateMode)) update.gateMode = 'all';
   if (Object.keys(update).length) await chrome.storage.local.set(update);
 }
 
@@ -177,7 +238,7 @@ async function injectIntoOpenTabs() {
       tab.id == null || tab.discarded
         ? null
         : chrome.scripting
-            .executeScript({ target: { tabId: tab.id }, files: ['sites.js', 'content.js'] })
+            .executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['sites.js', 'content.js'] })
             .catch(() => {}) // chrome:// pages, the Web Store, error pages, etc.
     )
   );
@@ -188,7 +249,10 @@ chrome.runtime.onInstalled.addListener(async () => {
   await reconcile();
   await injectIntoOpenTabs();
 });
-chrome.runtime.onStartup.addListener(reconcile);
+chrome.runtime.onStartup.addListener(async () => {
+  await chrome.storage.local.set({ gatedTabs: {}, mutedByUs: {} });
+  await reconcile();
+});
 // The worker also wakes for alarms and messages; a cheap check each time keeps
 // the timer honest if an alarm was lost (e.g. the machine slept through it).
 reconcile();

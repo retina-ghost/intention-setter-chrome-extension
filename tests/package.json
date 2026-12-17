@@ -1,0 +1,11 @@
+{
+  "name": "intention-gate-tests",
+  "private": true,
+  "description": "Headless, muted, offline end-to-end tests for the Intention Gate extension.",
+  "scripts": {
+    "test": "node gate.test.js"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.0"
+  }
+}
