@@ -1,4 +1,4 @@
-// Intention Setter - watched-site helpers shared by the service worker,
+// Intention Gate - site and intention helpers shared by the service worker,
 // the content script and the options page.
 
 (() => {
@@ -50,5 +50,46 @@
     return list.find((site) => host === site || host.endsWith(`.${site}`)) || null;
   }
 
-  self.IntentionSites = { DEFAULT_SITES, normalizeSite, matchSite };
+  // Phrases that describe browsing rather than a task.
+  const VAGUE = [
+    'nothing', 'idk', 'i dont know', 'dunno', 'whatever', 'bored', 'stuff', 'something',
+    'random', 'random stuff', 'just looking', 'looking around', 'checking stuff',
+    'chill', 'chilling', 'relax', 'relaxing', 'test', 'testing', 'asdf', 'none', 'na', 'n a'
+  ];
+  const BROWSING = /^(just )?(browse|browsing|scroll|scrolling|surf|surfing|look around|looking around|wander|wandering|kill time|killing time|waste time|wasting time)\b/;
+  const KEY_RUNS = ['qwer', 'wert', 'erty', 'rtyu', 'tyui', 'yuio', 'uiop', 'asdf', 'sdfg', 'dfgh', 'fghj', 'ghjk', 'hjkl', 'zxcv', 'xcvb', 'cvbn', 'vbnm'];
+
+  // "asdf", "sdfgh", "xkcdq": keyboard runs or vowel-less strings of letters.
+  function looksMashed(word) {
+    const w = word.toLowerCase();
+    if (!/^\p{L}+$/u.test(w) || w.length < 3) return false;
+    if (KEY_RUNS.some((run) => w.includes(run))) return true;
+    return /^[a-z]+$/.test(w) && !/[aeiouy]/.test(w);
+  }
+
+  // Returns an error message if `text` isn't a concrete intention, else null.
+  // Used by the lock screen (and the worker, as the final say) so the gate
+  // can't be cleared with "asdf" or "browsing".
+  function checkIntention(text) {
+    const t = String(text || '').trim().replace(/\s+/g, ' ');
+    if (!t) return 'Please enter an intention.';
+    const words = t.split(' ').filter((w) => /[\p{L}\p{N}]/u.test(w));
+    if (t.length < 8 || words.length < 2) {
+      return 'Be specific: what exactly will you do? Use at least two words.';
+    }
+    const lettersOnly = t.replace(/\s/g, '').toLowerCase();
+    if (new Set(lettersOnly).size < 4) return "That doesn't look like a real task.";
+    const plain = t.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim();
+    if (VAGUE.includes(plain) || BROWSING.test(plain)) {
+      return 'That sounds like browsing. Name the concrete thing you will do.';
+    }
+    const plainWords = plain.split(' ').filter(Boolean);
+    const filler = plainWords.filter((w) => VAGUE.includes(w) || looksMashed(w));
+    if (new Set(plainWords).size === 1 || filler.length * 2 >= plainWords.length) {
+      return "That doesn't look like a real task.";
+    }
+    return null;
+  }
+
+  self.IntentionSites = { DEFAULT_SITES, normalizeSite, matchSite, checkIntention };
 })();
