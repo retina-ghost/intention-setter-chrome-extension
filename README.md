@@ -70,6 +70,8 @@ background.js   Service worker: timer (chrome.alarms), check-in notification, ta
 content.js      Panel and lock screen (Shadow DOM), media pausing, to-do list, watched-site prompts
 sites.js        Default site list, URL matching and the intention check (shared)
 options.html/js Settings page: lock mode, always-allowed and watched sites
+tests/          Headless, muted, offline end-to-end tests (cd tests && npm install && npm test)
+HANDOFF.md      Current state, design notes and open questions for the next person
 LICENSE         MIT License
 ```
 
